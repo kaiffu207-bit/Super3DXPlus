@@ -16,7 +16,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 
-from setupkit import ROOT, ISSUES, say, ask, yes, step, which, choose_build, run_logged, explain_failure
+from setupkit import ROOT, ISSUES, say, ask, yes, step, which, choose_build, run_logged, explain_failure, game_from, browse_folder
 
 TOOLS = os.path.join(ROOT, ".super3dx")
 SDK_PACKAGES = ["platform-tools", "platforms;android-34", "build-tools;35.0.0", "ndk;26.1.10909125"]
@@ -297,11 +297,47 @@ def run(build_py, jobs):
     jdk = ensure_jdk()
     sdk = ensure_sdk(jdk)
 
+    jp_game = info.get("jp_game_dir")
+    if jp_game and not os.path.isdir(jp_game):
+        jp_game = None
+    if region == "Export" and not jp_game:
+        has_mixed = any(os.path.isfile(os.path.join(ROOT, "build", t, ".mixed")) for t in ("windows", "linux", "macos", "pi"))
+        if has_mixed:
+            jp_info_path = os.path.join(ROOT, "Super3DXPlus-Japan", "build-info.json")
+            if os.path.isfile(jp_info_path):
+                try:
+                    cand = json.load(open(jp_info_path, encoding="utf-8")).get("game_dir")
+                    if cand and os.path.isdir(cand):
+                        jp_game = cand
+                except (OSError, ValueError):
+                    pass
+            while not jp_game:
+                say("\nThis Export build has Japanese features enabled. Select your Japan 3DX+ dump folder (or press Enter to browse):")
+                a = ask("> ")
+                if a.lower() in ("no", "n", "q"):
+                    break
+                jp_game = game_from(a or browse_folder())
+            if jp_game:
+                info["jp_game_dir"] = jp_game
+                try:
+                    json.dump(info, open(os.path.join(folder, "build-info.json"), "w", encoding="utf-8"), indent=1)
+                except OSError:
+                    pass
+
+    android_work = os.path.join(ROOT, "build", "android")
+    os.makedirs(android_work, exist_ok=True)
+    mixed_flag = os.path.join(android_work, ".mixed")
+    if jp_game:
+        open(mixed_flag, "w").close()
+    elif os.path.isfile(mixed_flag):
+        os.remove(mixed_flag)
+
     step(3, total, "build the app")
     log = os.path.join(ROOT, "build", "logs", "setup-android-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
     say("(everything below is also saved in %s)\n" % os.path.relpath(log, ROOT))
     say("Regenerating the sources for this version of the game...")
-    rc = run_logged([sys.executable, build_py, "gensrc", game], log)
+    gensrc_cmd = [sys.executable, build_py, "gensrc", game] + (["--jp-dump", jp_game] if jp_game else [])
+    rc = run_logged(gensrc_cmd, log)
     if rc:
         explain_failure(log, rc)
         return 1

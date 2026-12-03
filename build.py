@@ -732,13 +732,13 @@ def read_info(folder):
         return None
 
 
-def write_info(folder, md5, region, game=None):
+def write_info(folder, md5, region, game=None, jp_game=None):
     import json, time
     commit = None
     if which("git") and os.path.isdir(os.path.join(ROOT, ".git")):
         r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True)
         commit = r.stdout.strip() or None
-    json.dump({"tools": tools_hash(), "core": core_hash(), "steps": {s: step_hash(s) for s in STEP_ONLY}, "main_md5": md5, "region": region, "built": time.strftime("%Y-%m-%d %H:%M"), "source_commit": commit, "game_dir": game},
+    json.dump({"tools": tools_hash(), "core": core_hash(), "steps": {s: step_hash(s) for s in STEP_ONLY}, "main_md5": md5, "region": region, "built": time.strftime("%Y-%m-%d %H:%M"), "source_commit": commit, "game_dir": game, "jp_game_dir": jp_game},
               open(os.path.join(folder, "build-info.json"), "w", encoding="utf-8"), indent=1)
 
 
@@ -999,7 +999,7 @@ def wizard(folder, opt, jobs, full=False):
         except PermissionError:
             say("\nThe game could not be updated because a file is in use: close the game (and any window showing that folder) and run setup again.")
             return 1
-        write_info(dest, md5, region, game)
+        write_info(dest, md5, region, game, jp_game)
         say("Updated in %d minutes." % ((time.time() - t0) // 60))
     else:
         pk = os.path.join(built, "package")
@@ -1011,7 +1011,7 @@ def wizard(folder, opt, jobs, full=False):
                 shutil.copytree(os.path.join(dest, "save"), os.path.join(pk, "save"), dirs_exist_ok=True)
             os.replace(dest, old)
         os.replace(pk, dest)
-        write_info(dest, md5, region, game)
+        write_info(dest, md5, region, game, jp_game)
         if old:
             shutil.rmtree(old, ignore_errors=True)
         say("Built in %d minutes." % ((time.time() - t0) // 60))
@@ -1095,7 +1095,8 @@ def main():
     if a.cmd == "gensrc":
         if not a.arcade:
             die("gensrc needs the arcade dump folder")
-        pipeline("gen", a.arcade, "--phys")
+        jp_arg = getattr(a, "jp_dump", None)
+        pipeline("gen", a.arcade, "--phys", *(["--jp-dump", jp_arg] if jp_arg else []))
         return
     if a.cmd in ("pi", "android"):
         _guided(a.cmd, a.jobs)

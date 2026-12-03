@@ -139,9 +139,15 @@ def build(sdk, jdk, out_apk, pkg=None, label=None, embed=None, vulkan=True, keys
     if newer(os.path.join(ROOT, "src/phys/phys_rc.c"), phys_o):
         say("compiling the arcade physics (a minute or two)...")
         run(clang + ["-O2", "-fPIC", "-ffp-contract=off", "-DRC_FPT=double", "-w", "-Isrc/phys", "-c", "src/phys/phys_rc.c", "-o", phys_o], env=env)
+    reg_id = 1
+    cardb_h = os.path.join(ROOT, "src", "cardb.h")
+    if os.path.isfile(cardb_h):
+        ctxt = open(cardb_h, "r", encoding="utf-8", errors="ignore").read()
+        if "GEMBALLA" in ctxt:
+            reg_id = 3 if (os.path.isfile(os.path.join(work, ".mixed")) or (pkg and pkg != "com.wmmt.port")) else 2
     say("compiling the game...")
     so = os.path.join(work, "apk", "lib", "arm64-v8a", "libwmmt.so")
-    run(clang + ["-O2", "-fPIC", "-shared", "-std=gnu99", "-Wall", "-Wno-unused-function", "-DRC_FPT=double", "-DWMMT_EGL"] + gfx +
+    run(clang + ["-O2", "-fPIC", "-shared", "-std=gnu99", "-Wall", "-Wno-unused-function", "-DRC_FPT=double", "-DWMMT_EGL", "-DWMMT_BUILD_REGION=%d" % reg_id] + gfx +
         ["-mcpu=cortex-a73", "-Isrc", "-Iplatform/android", "-Iplatform/sdl2", "-Ithird_party/stb"] + NATIVE_SRCS + [phys_o, "-o", so,
          "-landroid"] + gfx_libs + ["-laaudio", "-llog", "/system/lib64/libz.so" if ndk is None else "-lz", "-lm", "-Wl,-z,max-page-size=16384"], env=env)
 
