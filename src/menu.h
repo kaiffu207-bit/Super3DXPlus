@@ -481,6 +481,8 @@ typedef struct {
     char name[MENU_VS_PLAYERS][17], car[MENU_VS_PLAYERS][32];
     short glyph[MENU_VS_PLAYERS][5]; /* the names' own characters (namedb.h's, -1 past the end; none from an older build) */
     unsigned char mismatch[MENU_VS_PLAYERS]; /* a player on another build (app.c VS_BUILD): no start with one */
+    unsigned char region[MENU_VS_PLAYERS]; /* 0 raw EXP, 1 EXP, 2 JPN, 3 MIXED */
+    int asset_mismatch; /* 1 when lobby mixes {JPN, MIXED} with {EXP} */
     int ready, auto_ready;  /* this player is ready for the next round (a click each round; the host's START waits for every other player), and clicks it by itself (AUTO READY, saved) */
     unsigned char ready_of[MENU_VS_PLAYERS]; /* each player's, from its status */
     int free; /* FREE DRIVE (hidden, experimental): this machine's own versus game, started at once, 99 km (app.c vs_menu) */

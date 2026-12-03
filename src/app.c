@@ -3920,6 +3920,33 @@ static void movie_close(void) {
 #define VS_PROFILE 22
 /* then the soundtrack choice (its sound source (the car's OST) in the top bits, the line + 2 below; 0 none) and the last race's place (0 none): the one who picks the song (the host first, then the last race's winner) is read there */
 #define VS_PROFILE_BGM 22
+
+/* MIXED_HELPERS */
+#include <string.h>
+
+int g_mixed_spoof_active = 0;
+
+static int mixed_z33_car_index(void) {
+  static int idx = -1;
+  if (idx < 0) {
+    idx = 4; /* safe fallback: usually Z33 in Nissan list */
+#if defined(CARDB_NCARS) && defined(CARDB_ALL)
+    int maker = 3; /* Nissan when Gemballa is present as maker 0 */
+    if (maker >= 0 && maker < CARDB_ALL) {
+      int i;
+      for (i = 0; i < CARDB_NCARS[maker]; ++i) {
+        const char *label = CARDB_CARS[maker][i].label;
+        if (label && (strstr(label, "Z33") || strstr(label, "350Z") || strstr(label, "Fairlady"))) {
+          idx = i;
+          break;
+        }
+      }
+    }
+#endif
+  }
+  return idx < 0 ? 4 : idx;
+}
+
 #define VS_PROFILE_PLACE 23
 #define VS_PROFILE_LEN 24
 _Static_assert(CAR_LINK_PACKET == 0x278 && NET_PLAYERS == 4 && VS_PROFILE_LEN == 24 && MENU_VS_TUNED == 76 && MENU_VS_READY == 12 && MENU_VS_DAY_OMAKASE == 72 && MENU_VS_CARDS == 9,
@@ -4031,13 +4058,24 @@ static void vs_profile(unsigned char *p) {
   p[VS_PROFILE_BUILD] = 'W', p[VS_PROFILE_BUILD + 1] = VS_BUILD;
   p[VS_PROFILE_CC] = (unsigned char)(G.menu.ccolor[mk][sl] > 0 ? G.menu.ccolor[mk][sl] : 0);
   p[VS_PROFILE_BGM] = (unsigned char)menu_vs_pick(&G.menu);
-  p[VS_PROFILE_PLACE] = (unsigned char)(G.menu.vs.last_place > 0 && G.menu.vs.last_place < 255 ? G.menu.vs.last_place : 0);
+  {
+#ifndef WMMT_BUILD_REGION
+#define WMMT_BUILD_REGION 0
+#endif
+    int reg = WMMT_BUILD_REGION;
+    if (reg <= 0) {
+      const char *lbl = CARDB_CARS[0][0].label;
+      reg = (lbl && strncmp(lbl, "GEMBALLA", 8) == 0) ? 2 : 1;
+    }
+    unsigned char place = (unsigned char)(G.menu.vs.last_place > 0 && G.menu.vs.last_place < 16 ? G.menu.vs.last_place : 0);
+    p[VS_PROFILE_PLACE] = (unsigned char)(((reg & 0x0F) << 4) | (place & 0x0F));
+  }
 }
 
 /* who picks the race's song: the host the first time, then the last race's winner (a profile's place byte 1); the host again if that one is gone */
 static int vs_picker(const net_lobby *l) {
   for (int i = 0; i < l->n && i < NET_PLAYERS; ++i)
-    if (l->player[i].profile_len > VS_PROFILE_PLACE && l->player[i].profile[VS_PROFILE_PLACE] == 1) return i;
+    if (l->player[i].profile_len > VS_PROFILE_PLACE && (l->player[i].profile[VS_PROFILE_PLACE] & 0x0F) == 1) return i;
   return l->host;
 }
 
@@ -4379,7 +4417,7 @@ static void vs_menu(void) {
       !(m->screen == MENU_BGM && m->vs.day) && !(m->screen == MENU_SETTING && m->vs.tuning)) { /* left the screen */
     m->vs.tuning = m->vs.tuned = 0;
     if (net_is_open() || vs_host_is_open() || m->vs.n_found) vs_off();
-    m->vs.state = MENU_VS_OFF, m->vs.n = 0;
+    m->vs.state = MENU_VS_OFF, m->vs.n = 0, m->vs.asset_mismatch = 0;
     return;
   }
   if (m->vs.tuning && m->vs.state == MENU_VS_OFF) { /* (its game gone under the HP screen) */
@@ -4490,10 +4528,36 @@ static void vs_menu(void) {
   }
   unsigned char profile[VS_PROFILE_LEN];
   vs_profile(profile);
+  { /* MIXED_PROFILE_SPOOF_LOBBY */
+    int mixed_has_vanilla = 0;
+    const net_lobby *mixed_l = net_lobby_now();
+    if (mixed_l && mixed_l->connected) {
+      int mixed_i;
+      for (mixed_i = 0; mixed_i < mixed_l->n; ++mixed_i) {
+        // Vanilla builds have a profile length < VS_PROFILE (which is 22)
+        if (mixed_i != mixed_l->me && mixed_l->player[mixed_i].profile_len < VS_PROFILE) {
+          mixed_has_vanilla = 1;
+          break;
+        }
+      }
+    }
+    if (mixed_has_vanilla && profile[0] == 0
+#ifdef CARDB_MAKER0
+        && CARDB_MAKER0 == 0
+#endif
+    ) {
+      profile[0] = 3; /* Nissan */
+      profile[1] = mixed_z33_car_index();
+      g_mixed_spoof_active = 1;
+      /* handled by lobby asset_mismatch banner */
+    } else {
+      g_mixed_spoof_active = 0;
+    }
+  }
   net_poll(now, menu_vs_status(m), name, profile, VS_PROFILE_LEN);
   if (net_host_closed()) {
     vs_off();
-    m->vs.state = MENU_VS_OFF, m->vs.n = 0;
+    m->vs.state = MENU_VS_OFF, m->vs.n = 0, m->vs.asset_mismatch = 0;
     snprintf(m->vs.note, sizeof m->vs.note, "THE HOST CLOSED THE GAME");
     vs_last_set("THE HOST CLOSED THE GAME");
     return;
@@ -4550,7 +4614,27 @@ static void vs_menu(void) {
     vs_area(m, l, now);
     vs_day(m, l, now);
     vs_tune(m, l, now);
-    { int bad = 0; for (int i = 0; i < m->vs.n; ++i) bad |= m->vs.mismatch[i]; if (!bad) vs_last_set("CONNECTED"); }
+    {
+      int bad = 0, has_jp = 0, has_exp = 0;
+      int my_reg = WMMT_BUILD_REGION;
+      if (my_reg <= 0) {
+        const char *lbl = CARDB_CARS[0][0].label;
+        my_reg = (lbl && strncmp(lbl, "GEMBALLA", 8) == 0) ? 2 : 1;
+      }
+      for (int i = 0; i < m->vs.n; ++i) {
+        bad |= m->vs.mismatch[i];
+        const net_player *pl = &l->player[i];
+        int reg = (i == l->me) ? my_reg
+                : (pl->profile_len > VS_PROFILE_PLACE ? ((pl->profile[VS_PROFILE_PLACE] >> 4) & 0x0F) : 0);
+        m->vs.region[i] = (unsigned char)reg;
+        if (!m->vs.mismatch[i]) {
+          if (reg == 2 || reg == 3) has_jp = 1;
+          else has_exp = 1;
+        }
+      }
+      m->vs.asset_mismatch = (m->vs.state >= MENU_VS_LOBBY && m->vs.n >= 2 && has_jp && has_exp) ? 1 : 0;
+      if (!bad) vs_last_set("CONNECTED");
+    }
   }
   double silent = l->connected ? net_silence(now) : now - G.vs_asked;
   /* a host gone without a word (its app closed, its device asleep): back to the search, where
@@ -4558,7 +4642,7 @@ static void vs_menu(void) {
   if (l->connected && !vs_host_is_open() && m->vs.state == MENU_VS_LOBBY && silent > VS_GONE) {
     fprintf(stderr, "versus: the host went away\n");
     vs_off();
-    m->vs.state = MENU_VS_OFF, m->vs.n = 0;
+    m->vs.state = MENU_VS_OFF, m->vs.n = 0, m->vs.asset_mismatch = 0;
     snprintf(m->vs.note, sizeof m->vs.note, "THE HOST LOST CONNECTION");
     vs_last_set("THE HOST LOST CONNECTION");
     return;
@@ -5811,6 +5895,12 @@ void app_frame(float dt) {
     unsigned char profile[VS_PROFILE];
     vs_name(name, sizeof name);
     vs_profile(profile);
+  { /* MIXED_PROFILE_SPOOF_RACE */
+    if (g_mixed_spoof_active && profile[0] == 0) {
+      profile[0] = 3; /* Nissan */
+      profile[1] = mixed_z33_car_index();
+    }
+  }
     /* (a host relays the others' packets all through it too) */
     if (vs_host_is_open()) vs_host_poll(now_ms() * 1e-3, name);
     net_poll(now_ms() * 1e-3, 1, name, profile, VS_PROFILE_LEN);

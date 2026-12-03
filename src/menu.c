@@ -5179,6 +5179,31 @@ static int card_field(int t, float *x, float *y) {
 
 #include "cardpages.h"
 
+/* MIXED_HELPER */
+#include <string.h>
+
+static int mixed_z33_car_index(void) {
+  static int idx = -1;
+  if (idx < 0) {
+    idx = 4; /* safe fallback: usually Z33 in Nissan list */
+#if defined(CARDB_NCARS) && defined(CARDB_ALL)
+    int maker = 3; /* Nissan when Gemballa is present as maker 0 */
+    if (maker >= 0 && maker < CARDB_ALL) {
+      int i;
+      for (i = 0; i < CARDB_NCARS[maker]; ++i) {
+        const char *label = CARDB_CARS[maker][i].label;
+        if (label && (strstr(label, "Z33") || strstr(label, "350Z") || strstr(label, "Fairlady"))) {
+          idx = i;
+          break;
+        }
+      }
+    }
+#endif
+  }
+  return idx < 0 ? 4 : idx;
+}
+
+
 /* the card's pages have arrows at either side for the touch screen (the view change and the steering turn them on the controls): shown where
  * the pages can be turned, tapped in the band they stand in, CARD_ARROW_W from each edge (the menu's 640 wide space) */
 #define CARD_ARROW_W 64.0f
@@ -10902,6 +10927,13 @@ static void draw_vs(const menu_state *m, int clock, int bars, float screen_w, fl
     char s[48];
     snprintf(s, sizeof s, "LAST RACE: %s OF %d", vs_place_name(m->vs.last_place), m->vs.last_n);
     hud_ui_text(s, VS_LEFT, 612, 2.5f, 1, 1, 1, 0.9f);
+  }  if (m->vs.state >= MENU_VS_LOBBY && m->vs.asset_mismatch) {
+    const char *w1 = "WARNING: REGION MISMATCH (JPN/MIXED VS EXP) - MISSING GAME ASSETS";
+    const char *w2 = "OPPONENT CAR MODELS WILL APPEAR RANDOM DURING THE RACE";
+    float s1 = fminf(2.1f, 680.0f / hud_ui_text_width(w1, 1.0f));
+    float s2 = fminf(2.0f, 680.0f / hud_ui_text_width(w2, 1.0f));
+    hud_ui_text(w1, 512.0f - 0.5f * hud_ui_text_width(w1, s1), 656.0f, s1, 1.0f, 0.55f, 0.1f, 1.0f);
+    hud_ui_text(w2, 512.0f - 0.5f * hud_ui_text_width(w2, s2), 682.0f, s2, 1.0f, 0.85f, 0.4f, 0.95f);
   }
   /* the lobby */
   vs_label("PLAYERS", VS_RIGHT, 140, 2.5f, 0.85f);

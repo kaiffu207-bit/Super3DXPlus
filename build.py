@@ -251,7 +251,13 @@ def build_exe(target, cc, opt, jobs):
     obj = os.path.join(out, "obj")
     os.makedirs(obj, exist_ok=True)
     inc = ["-Isrc", "-Isrc/phys", "-Iplatform/sdl2", "-Ithird_party/stb", "-Ithird_party/zlib", "-Ithird_party/khronos"]
-    flags = [opt, "-std=gnu99", "-Wall", "-Wno-unused-function", "-ffp-contract=off", "-DRC_FPT=double", "-DWMMT_EGL"]
+    _reg_id = 1
+    _cardb_h = os.path.join(ROOT, "src", "cardb.h")
+    if os.path.isfile(_cardb_h):
+        _ctxt = open(_cardb_h, "r", encoding="utf-8", errors="ignore").read()
+        if "GEMBALLA" in _ctxt:
+            _reg_id = 3 if os.path.isfile(os.path.join(out, ".mixed")) else 2
+    flags = [opt, "-std=gnu99", "-Wall", "-Wno-unused-function", "-ffp-contract=off", "-DRC_FPT=double", "-DWMMT_EGL", "-DWMMT_BUILD_REGION=%d" % _reg_id]
     if mac:
         flags += ["-DWMMT_MACOS"]
     link = []
@@ -795,9 +801,15 @@ def last_game():
     return [g for _, g in sorted(found, reverse=True)]
 
 
-def refresh(game, target, opt, jobs, steps=()):
+def refresh(game, target, opt, jobs, steps=(), jp_dump=None):
     """the quick update: the generated sources and the player; no data conversion but the quick steps asked for (STEP_ONLY: steps)"""
-    pipeline("gen", game, "--phys")
+    os.makedirs(os.path.join(ROOT, 'build', target), exist_ok=True)
+    _mf = os.path.join(ROOT, 'build', target, '.mixed')
+    if jp_dump: open(_mf, 'w').close()
+    elif os.path.isfile(_mf): os.remove(_mf)
+    jp_args = ['--jp-dump', jp_dump] if jp_dump else []
+    pipeline("gen", game, "--phys", *jp_args)
+    pipeline("convert", game, *(["--no-media"] if not media else []), *jp_args)
     for s in steps:
         if s not in STEP_ONLY:
             die("not a quick step: %s" % s)
@@ -905,6 +917,26 @@ def wizard(folder, opt, jobs, full=False):
             return 1
         region = "Custom"
 
+    # MIXED_PATCH_APPLIED: JP Restoration Prompt
+    jp_game = None
+    if region == "Export":
+        say("Do you want to re-enable lost features from japanese version (e.g. Gemballa cars)? If yes enter the folder of japan dump below, if not type \"No\" or \"N\"")
+        while True:
+            a = ask("> ")
+            if a.lower() in ("no", "n", "q"): break
+            folder_jp = a or browse_folder()
+            if not folder_jp: continue
+            jp_game = game_from(folder_jp)
+            if jp_game:
+                jp_md5 = hashlib.md5(open(os.path.join(jp_game, "main"), "rb").read()).hexdigest()
+                if KNOWN.get(jp_md5) == "Japan":
+                    say("Recognised: the Japan version of 3DX+.")
+                    break
+                else:
+                    say("This is not the Japan version. Please select the correct folder.")
+            else:
+                say("No `main` file and `data` folder found in: %s" % folder_jp)
+
     # 3 ------------------------------------------------------------------------------------------------------------
     import time
     dest = os.path.join(ROOT, "Super3DXPlus-" + region)
@@ -939,6 +971,8 @@ def wizard(folder, opt, jobs, full=False):
     cmd = [sys.executable, os.path.abspath(__file__), "refresh" if can_update else "all", game, "--target", target, "-O" + opt, "-j", str(jobs)]
     if can_update and redo:
         cmd += ["--steps", ",".join(redo)]
+    if jp_game:
+        cmd += ["--jp-dump", jp_game]
     try:
         rc = run_logged(cmd, log)
     except KeyboardInterrupt:
@@ -1036,6 +1070,7 @@ def main():
     ap.add_argument("--no-media", action="store_true", help="data: skip the sounds, music and movies")
     ap.add_argument("--steps", default="", help="refresh: these quick conversion steps too (comma separated, build.py STEP_ONLY)")
     ap.add_argument("--full", action="store_true", help="wizard: rebuild everything even if the earlier build is up to date")
+    ap.add_argument("--jp-dump", help="the japanese arcade dump folder to restore Gemballa and JP features")
     a = ap.parse_args()
     if a.cmd == "wizard":
         try:
@@ -1068,7 +1103,7 @@ def main():
     if a.cmd == "refresh":
         if not a.arcade:
             die("refresh needs the arcade dump folder")
-        refresh(a.arcade, a.target, a.opt, a.jobs, [s for s in a.steps.split(",") if s])
+        refresh(a.arcade, a.target, a.opt, a.jobs, [s for s in a.steps.split(",") if s], getattr(a, "jp_dump", None))
         return
     if a.cmd == "doctor":
         doctor()
@@ -1079,8 +1114,13 @@ def main():
     elif a.cmd in ("data", "all"):
         if not a.arcade:
             die("%s needs the arcade dump folder" % a.cmd)
-        pipeline("gen", a.arcade, "--phys")
-        pipeline("convert", a.arcade, *(["--no-media"] if a.no_media else []))
+        jp_arg = getattr(a, 'jp_dump', None)
+        os.makedirs(os.path.join(ROOT, 'build', a.target), exist_ok=True)
+        _mf = os.path.join(ROOT, 'build', a.target, '.mixed')
+        if jp_arg: open(_mf, 'w').close()
+        elif os.path.isfile(_mf): os.remove(_mf)
+        pipeline("gen", a.arcade, "--phys", *(["--jp-dump", jp_arg] if jp_arg else []))
+        pipeline("convert", a.arcade, *(["--no-media"] if a.no_media else []), *(["--jp-dump", jp_arg] if jp_arg else []))
     if a.cmd in ("exe", "all"):
         build_exe(a.target, a.cc, a.opt, a.jobs)
     if a.cmd in ("package", "all"):

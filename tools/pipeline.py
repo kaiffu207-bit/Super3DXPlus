@@ -104,7 +104,7 @@ def _link_file(target, link):
         shutil.copyfile(target, link)  # (`main` is one file of some 40 MB)
 
 
-def arcade_view(arcade, view):
+def arcade_view(arcade, view, jp_arcade=None):
     """A read-only view of an arcade dump where the region's art and text sit in the folders the tools read: the Japan
     dump keeps them in `sprite`, `anime`, `movie` and `cutin/jp`, the export dump in `sprite-us`, `anime-us`, `movie-us`
     and `cutin/us` (the plain ones empty). Nothing is copied and the dump is not changed. Returns "japan" or "english"."""
@@ -138,6 +138,8 @@ def arcade_view(arcade, view):
         _link_dir(os.path.join(cut, "us"), os.path.join(view, "data", "cutin", "jp"))
         lang = "english"
         print("region text: cutin/jp -> cutin/us")
+    if jp_arcade:
+        _merge_jp_into_view(jp_arcade, arcade, view, lang)
     return lang
 
 
@@ -185,15 +187,277 @@ def tool_env(main):
     env["PYTHONUTF8"] = "1"  # Windows Python otherwise reads and writes files in the regional code page (cp1252) and the Japanese text fails
     return env
 
+# ---------------------------------------------------------------------------------------------------------- transfer
+
+def _remap_anm_sprites(src_anm, dst_anm, jp_n, en_bn):
+    """Copy a JP binary .anm file and remap its internal sprite IDs to the Export main sprite table."""
+    import struct
+    data = bytearray(open(src_anm, "rb").read())
+    nf, = struct.unpack_from("<I", data, 0)
+    frames = [struct.unpack_from("<2I", data, 8 + 8 * i) for i in range(nf)]
+    base = 8 + 8 * nf
+    nrecs = max((s + n for s, n in frames), default=0)
+    for k in range(nrecs):
+        off = base + 64 * k
+        sid, = struct.unpack_from("<i", data, off)
+        if sid != -1:
+            name = jp_n.get(sid)
+            if name and name in en_bn:
+                struct.pack_into("<i", data, off, en_bn[name])
+    if os.path.lexists(dst_anm):
+        _unlink(dst_anm)
+    with open(dst_anm, "wb") as f:
+        f.write(data)
+
+def _merge_jp_into_view(jp_arcade, arcade, view, lang):
+    """Link missing Japanese Gemballa assets and remap JP brand/menu .anm files into the staging view."""
+    import wmmtaddr, sprids
+
+    jp_arcade = os.path.abspath(jp_arcade)
+    print("Linking Japanese assets into staging view...")
+
+    # 1. Gemballa car and rival character folders
+    for subdir in ("car", "characar"):
+        jp_dir = os.path.join(jp_arcade, "data", subdir)
+        exp_dir = os.path.join(arcade, "data", subdir)
+        view_dir = os.path.join(view, "data", subdir)
+        if not os.path.isdir(jp_dir):
+            continue
+        _unlink(view_dir)
+        os.makedirs(view_dir, exist_ok=True)
+        if os.path.isdir(exp_dir):
+            for e in os.listdir(exp_dir):
+                s = os.path.join(exp_dir, e)
+                d = os.path.join(view_dir, e)
+                _link_dir(s, d) if os.path.isdir(s) else _link_file(s, d)
+        for d in sorted(os.listdir(jp_dir)):
+            if not d.lower().startswith("gem_"):
+                continue
+            src = os.path.join(jp_dir, d)
+            exp_sub = os.path.join(exp_dir, d)
+            dst = os.path.join(view_dir, d)
+            if not os.path.isdir(src):
+                continue
+            if subdir == "car" and os.path.isfile(os.path.join(exp_sub, "car.lua")):
+                continue
+            if os.path.lexists(dst):
+                _unlink(dst)
+            _link_dir(src, dst)
+            print("  linked %s/%s" % (subdir, d))
+
+    # 2. Gemballa & uncensored JP story sprites (into sprite-us for Export, sprite for JP)
+    jp_spr = os.path.join(jp_arcade, "data", "sprite")
+    spr_dir = "sprite-us" if lang == "english" else "sprite"
+    base_spr = os.path.join(arcade, "data", spr_dir)
+    view_spr = os.path.join(view, "data", spr_dir)
+    if os.path.isdir(jp_spr) and os.path.isdir(base_spr):
+        _unlink(view_spr)
+        os.makedirs(view_spr, exist_ok=True)
+        for f in os.listdir(base_spr):
+            s = os.path.join(base_spr, f)
+            d = os.path.join(view_spr, f)
+            _link_dir(s, d) if os.path.isdir(s) else _link_file(s, d)
+        _gem_ep_nums = {
+            "005", "007", "008", "010", "012", "013", "016", "019", "020", "025",
+            "037", "039", "041", "043", "045", "049", "051", "057", "064", "067",
+            "070", "073", "074", "077", "079", "080", "084", "088", "090", "101",
+            "103", "104", "105", "110",
+        }
+        _gem_ep_files = (
+            {f"menu_p_st_stage_{n}.png" for n in _gem_ep_nums}
+            | {f"menu_p_st_stage_g_{n}.png" for n in _gem_ep_nums}
+        )
+        for f in os.listdir(jp_spr):
+            fl = f.lower()
+            if any(k in fl for k in ("gem", "38rs", "rsr", "ava", "gullanm", "maker_image")) or fl in _gem_ep_files:
+                src = os.path.join(jp_spr, f)
+                dst = os.path.join(view_spr, f)
+                if os.path.isfile(src):
+                    if os.path.lexists(dst):
+                        _unlink(dst)
+                    _link_file(src, dst)
+    # 3. Remap JP brand select & Gemballa .anm files using Export sprite IDs (marker_carsel.py logic)
+    jp_anm = os.path.join(jp_arcade, "data", "anime")
+    base_anm = os.path.join(arcade, "data", "anime-us" if lang == "english" else "anime")
+    view_anm = os.path.join(view, "data", "anime")
+    if os.path.isdir(jp_anm) and os.path.isdir(base_anm):
+        _unlink(view_anm)
+        os.makedirs(view_anm, exist_ok=True)
+        for f in os.listdir(base_anm):
+            s = os.path.join(base_anm, f)
+            d = os.path.join(view_anm, f)
+            _link_dir(s, d) if os.path.isdir(s) else _link_file(s, d)
+
+        def load_table(main_path):
+            os.environ["WMMT_MAIN"] = main_path
+            wmmtaddr._table = None
+            return sprids.table(main_path)
+
+        jp_n, _ = load_table(os.path.join(jp_arcade, "main"))
+        _, en_bn = load_table(os.path.join(arcade, "main"))
+
+        override_anms = {"menu_layout_carsel_maker_.anm", "menu_g_carsel_maker_car_image.anm"}
+        for f in os.listdir(jp_anm):
+            fl = f.lower()
+            src = os.path.join(jp_anm, f)
+            dst = os.path.join(view_anm, f)
+            if not os.path.isfile(src):
+                continue
+            if f in override_anms or (("gem" in fl or "gullanm" in fl) and not os.path.lexists(dst)):
+                _remap_anm_sprites(src, dst, jp_n, en_bn)
+                print("  remapped anime/%s" % f)
+
+def patch_rivaldb_for_jp():
+    """Story mode: Shima back into the Blackbird, Ishida back into the Avalanche.
+    RIVALDB rows point into RIVALDB_CHARA by index, so swap the folder names IN PLACE
+    (indices stay valid), then re-append the export folders at the end of the array
+    (bumping RIVALDB_NCHARA) so the 10-in-a-row (tendb), which still names them,
+    keeps finding its chara packs."""
+    import re
+    p = os.path.join(ROOT, "src", "rivaldb.h")
+    if not os.path.isfile(p):
+        return
+    s = open(p, encoding="utf-8").read()
+    swaps = (
+        ("nis_Z33_Shima", "gem_964_38RS_Shima1st"),
+        ("sub_CXD_Normal", "gem_997_AVA_Normal"),
+        ("maz_JCESE_Masaki", "gem_964_RSR_Masaki"),
+        ("maz_SE3P_Kijima", "gem_964_38RS_Kijima"),
+    )
+    out = s
+    keep = []
+    for old, new in swaps:
+        if ('"%s"' % new) not in out and ('"%s",' % old) in out:
+            out = out.replace('"%s"' % old, '"%s"' % new)
+            keep.append(old)
+    if keep:
+        m = re.search(r"#define RIVALDB_NCHARA (\d+)", out)
+        out = out[:m.start(1)] + str(int(m.group(1)) + len(keep)) + out[m.end(1):]
+        m2 = re.search(r"(static const char \*const RIVALDB_CHARA\[RIVALDB_NCHARA\] = \{.*?)(\n\};)", out, re.S)
+        out = out[:m2.end(1)] + "".join('\n  "%s",' % k for k in keep) + out[m2.end(1):]
+    open(p, "w", encoding="utf-8").write(out)
+    print("Patched rivaldb.h: %s | kept for 10-in-a-row: %s" %
+          (", ".join(n for _, n in swaps), ", ".join(keep) or "none"))
+
+
+
+
+
+
+def patch_tendb_for_jp(jp_arcade):
+    """10-in-a-row mode: swap Shima from Export 350Z to his Gemballa 3.8RS Blackbird."""
+    import re, wmmtaddr, menupack
+    rdb_path = os.path.join(ROOT, "src", "rivaldb.h")
+    ten_path = os.path.join(ROOT, "src", "tendb.h")
+    if not (os.path.isfile(rdb_path) and os.path.isfile(ten_path)):
+        return
+    rdb = open(rdb_path, encoding="utf-8").read()
+    chara = re.findall(r'^  "([^"]+)",$', rdb.split("RIVALDB_CHARA[RIVALDB_NCHARA]", 1)[1], re.M)
+    if "gem_964_38RS_Shima1st" not in chara:
+        return
+    shima_idx = chara.index("gem_964_38RS_Shima1st")
+
+    ctype, model = 1, 281
+    jp_main = os.path.join(jp_arcade, "main")
+    if os.path.isfile(jp_main):
+        os.environ["WMMT_MAIN"] = jp_main
+        wmmtaddr._table = None
+        e = menupack.Elf(jp_main)
+        model = e.u32(wmmtaddr.A(0x9333660) + 24 * 30)
+        ctype = e.u32(wmmtaddr.A(0x9778fc0) + 4 * 30)
+
+    ten = open(ten_path, encoding="utf-8").read()
+    new_ten = re.sub(
+        r'\{ \d+, \d+, "CHARA_NIS_Z33_SHIMA", \d+ \}',
+        f'{{ {ctype}, {model}, "CHARA_GEM_964_38RS_SHIMA1ST", {shima_idx} }}',
+        ten,
+    )
+    if new_ten != ten:
+        open(ten_path, "w", encoding="utf-8", newline="\n").write(new_ten)
+        print(f"Patched tendb.h: Shima -> CHARA_GEM_964_38RS_Shima1st (type={ctype}, model={model}, chara={shima_idx})")
+
+
+def patch_story_for_jp(jp_arcade, arcade):
+    """Story loading screen & rival info: swap Shima (1st/2nd), Ishida, Masaki, and Kijima to Gemballa sprites."""
+    import re, wmmtaddr, sprids
+    pre_path = os.path.join(ROOT, "src", "storypre.h")
+    if not os.path.isfile(pre_path):
+        return
+    os.environ["WMMT_MAIN"] = os.path.join(arcade, "main")
+    wmmtaddr._table = None
+    _, exp_bn = sprids.table(os.path.join(arcade, "main"))
+
+    def sid(name):
+        return exp_bn.get(name, -1)
+
+    z33_shima = sid("CHARA_NIS_Z33_SHIMA")
+    shima_1st = sid("CHARA_GEM_964_38RS_SHIMA1ST")
+    shima_2nd = sid("CHARA_GEM_964_38RS_SHIMA2ND")
+    direct = {
+        sid("CHARA_SUB_CXD_NORMAL"): sid("CHARA_GEM_997_AVA_NORMAL"),
+        sid("CHARA_MAZ_JCESE_MASAKI"): sid("CHARA_GEM_964_RSR_MASAKI"),
+        sid("CHARA_MAZ_SE3P_KIJIMA"): sid("CHARA_GEM_964_38RS_KIJIMA"),
+    }
+    direct = {k: v for k, v in direct.items() if k > 1 and v > 1}
+    shima_2nd_eps = {5, 7, 8, 10, 84, 85}
+
+    lines = open(pre_path, encoding="utf-8").readlines()
+    pat = re.compile(r"^(\s*\{\s*(\d+),\s*\d+,\s*\d+,\s*\{)\s*(\d+),\s*(\d+),\s*(\d+)\s*(\}\s*,.*)$")
+    for i, ln in enumerate(lines):
+        m = pat.match(ln)
+        if not m:
+            continue
+        ep = int(m.group(2))
+        cars = [int(m.group(3)), int(m.group(4)), int(m.group(5))]
+        for idx, c in enumerate(cars):
+            if c == z33_shima and z33_shima > 1:
+                cars[idx] = shima_2nd if (ep in shima_2nd_eps and shima_2nd > 1) else shima_1st
+            elif c in direct:
+                cars[idx] = direct[c]
+        lines[i] = f"{m.group(1)} {cars[0]}, {cars[1]}, {cars[2]} {m.group(6)}\n"
+    open(pre_path, "w", encoding="utf-8", newline="\n").writelines(lines)
+
+    info_path = os.path.join(ROOT, "src", "storyinfo.h")
+    if os.path.isfile(info_path):
+        os.environ["WMMT_MAIN"] = os.path.join(jp_arcade, "main")
+        wmmtaddr._table = None
+        jp_n, _ = sprids.table(os.path.join(jp_arcade, "main"))
+        import menupack
+        jp_elf = menupack.Elf(os.path.join(jp_arcade, "main"))
+        jst = wmmtaddr.A(0x9739300)
+        plates = {}
+        for k in range(240):
+            bn = jp_n.get(jp_elf.u32(jst + 20 * k + 12), "")
+            if bn in ("cons_p_rival_car_38RS_name_001", "cons_p_rival_car_AVA_name_001") and bn in exp_bn:
+                plates[k] = exp_bn[bn]
+        ilines = open(info_path, encoding="utf-8").readlines()
+        idx, in_tbl = 0, False
+        for i, ln in enumerate(ilines):
+            if "STORYINFO_CHAR[" in ln:
+                in_tbl = True
+                continue
+            if in_tbl:
+                if ln.startswith("};"):
+                    break
+                m = re.match(r"^(\s*\{\s*-?\d+,\s*-?\d+,\s*-?\d+,\s*)(-?\d+)(\s*,\s*-?\d+\s*\},.*)$", ln)
+                if m:
+                    if idx in plates:
+                        ilines[i] = f"{m.group(1)}{plates[idx]}{m.group(3)}\n"
+                    idx += 1
+        open(info_path, "w", encoding="utf-8", newline="\n").writelines(ilines)
+    print("Patched storypre.h and storyinfo.h for JP Gemballa rivals")
+
 
 # ---------------------------------------------------------------------------------------------------------- gen
-def gen(arcade, phys):
+def gen(arcade, phys, jp_arcade=None):
     real = os.path.abspath(arcade)
+    view = _view_dir("arcade-view-gen")
+    arcade_view(real, view, jp_arcade)
+
     for need in ("main", "data"):
         if not os.path.exists(os.path.join(real, need)):
             sys.exit("%s has no %s: it must be a dump of the game with `main` and `data/`" % (real, need))
-    view = _view_dir("arcade-view-gen")
-    arcade_view(real, view)
+
     main = os.path.join(view, "main")
     d = os.path.join(view, "data")
     env = tool_env(main)
@@ -216,6 +480,8 @@ def gen(arcade, phys):
     run("tools/uvtab.py")
     print("story and 10-in-a-row...")
     run("tools/rivaldb.py", main, os.path.join(d, "characar"))
+    if jp_arcade or os.path.isdir(os.path.join(ROOT, "jpn_rom")):
+        patch_rivaldb_for_jp()
     run("tools/halodb.py", main, d)
     run("tools/traildb.py", main, d)
     for t in ("partdb", "storysel", "storyinfo", "storymovie", "storypre", "storydemo"):
@@ -248,6 +514,8 @@ def gen(arcade, phys):
         sh(PY, "recomp.py", "../../src/phys/phys_rc.c", *open(os.path.join(rc, "roots.txt")).read().split(), env=env, cwd=rc)
         sh(PY, "mkimage.py", "../../data/phys.img", env=env, cwd=rc)
         sh(PY, "mkrcaddr.py", "../../src", "../../src/phys/rc_addr.h", env=env, cwd=rc)
+    if jp_arcade or os.path.isdir(os.path.join(ROOT, "jpn_rom")):
+        patch_rivaldb_for_jp()
     print("done")
 
 
@@ -502,14 +770,14 @@ def steps(ctx):
     return st
 
 
-def convert(arcade, media, only, keep_going):
+def convert(arcade, media, only, keep_going, jp_arcade=None):
     real = os.path.abspath(arcade)
+    view = _view_dir("arcade-view")
+    lang = arcade_view(real, view, jp_arcade)
     if not (os.path.isfile(os.path.join(real, "main")) and os.path.isdir(os.path.join(real, "data"))):
         sys.exit("%s has no main and data/" % real)
     if not os.path.isfile(os.path.join(ROOT, "src", "phys", "phys_rc.c")):
         sys.exit("run `python tools/pipeline.py gen %s --phys` first" % arcade)
-    view = _view_dir("arcade-view")
-    lang = arcade_view(real, view)
     ctx = Ctx(real, view, real, lang, media)
     os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
     logs = os.path.join(ROOT, "build", "logs")
@@ -558,21 +826,23 @@ def main():
     g = sub.add_parser("gen")
     g.add_argument("arcade")
     g.add_argument("--phys", action="store_true", help="also the recompiled physics (src/phys/phys_rc.c, data/phys.img, src/phys/rc_addr.h)")
+    g.add_argument("--jp-dump", help="the japanese arcade dump folder to restore Gemballa and JP features")
     c = sub.add_parser("convert")
     c.add_argument("arcade")
     c.add_argument("--no-media", action="store_true", help="skip the sounds, the music and the movies (they need ffmpeg)")
     c.add_argument("--only", help="one step only (see `steps`)")
     c.add_argument("--keep-going", action="store_true")
+    c.add_argument("--jp-dump", help="the japanese arcade dump folder to restore Gemballa and JP features")
     sub.add_parser("steps")
     a = ap.parse_args()
     if a.cmd == "gen":
         try:
-            gen(a.arcade, a.phys)
+            gen(a.arcade, a.phys, getattr(a, "jp_dump", None))
         except subprocess.CalledProcessError as e:
             tool = [os.path.relpath(str(c), ROOT) if str(c).startswith(ROOT) else str(c) for c in e.cmd[1:3]]
             sys.exit("GENERATION STOPPED: a generator step failed (exit code %s): %s\n  The tool's own error message is just above." % (e.returncode, " ".join(tool)))
     elif a.cmd == "convert":
-        convert(a.arcade, not a.no_media, a.only, a.keep_going)
+        convert(a.arcade, not a.no_media, a.only, a.keep_going, getattr(a, "jp_dump", None))
     else:
         for name, limit, _ in steps(Ctx("", "", "", "japan", True)):
             print(name)
