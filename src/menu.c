@@ -10928,8 +10928,8 @@ static void draw_vs(const menu_state *m, int clock, int bars, float screen_w, fl
     snprintf(s, sizeof s, "LAST RACE: %s OF %d", vs_place_name(m->vs.last_place), m->vs.last_n);
     hud_ui_text(s, VS_LEFT, 612, 2.5f, 1, 1, 1, 0.9f);
   }  if (m->vs.state >= MENU_VS_LOBBY && m->vs.asset_mismatch) {
-    const char *w1 = "WARNING: REGION MISMATCH (JPN/MIXED VS EXP) - MISSING GAME ASSETS";
-    const char *w2 = "OPPONENT CAR MODELS WILL APPEAR RANDOM DURING THE RACE";
+    const char *w1 = "NOTE: CROSS-REGION LOBBY (JPN/MIXED VS EXP)";
+    const char *w2 = "GEMBALLA CARS WILL USE A FALLBACK MODEL ON EXP CLIENTS";
     float s1 = fminf(2.1f, 680.0f / hud_ui_text_width(w1, 1.0f));
     float s2 = fminf(2.0f, 680.0f / hud_ui_text_width(w2, 1.0f));
     hud_ui_text(w1, 512.0f - 0.5f * hud_ui_text_width(w1, s1), 656.0f, s1, 1.0f, 0.55f, 0.1f, 1.0f);

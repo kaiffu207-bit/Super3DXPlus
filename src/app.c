@@ -3924,27 +3924,38 @@ static void movie_close(void) {
 /* MIXED_HELPERS */
 #include <string.h>
 
-int g_mixed_spoof_active = 0;
+#ifndef CARDB_MAKER0
+#define CARDB_MAKER0 0
+#endif
 
-static int mixed_z33_car_index(void) {
-  static int idx = -1;
-  if (idx < 0) {
-    idx = 4; /* safe fallback: usually Z33 in Nissan list */
-#if defined(CARDB_NCARS) && defined(CARDB_ALL)
-    int maker = 3; /* Nissan when Gemballa is present as maker 0 */
-    if (maker >= 0 && maker < CARDB_ALL) {
-      int i;
-      for (i = 0; i < CARDB_NCARS[maker]; ++i) {
-        const char *label = CARDB_CARS[maker][i].label;
+static void vs_exp_proxy_car(int *out_mk, int *out_car) {
+  static int cached_mk = -1, cached_car = -1;
+  if (cached_mk < 0) {
+    cached_mk = 0;
+    cached_car = 0;
+    int nissan_mk = 3 - CARDB_MAKER0;
+    if (nissan_mk >= 0 && nissan_mk < CARDB_ALL) {
+      cached_mk = nissan_mk;
+      for (int i = 0; i < CARDB_NCARS[nissan_mk]; ++i) {
+        const char *label = CARDB_CARS[nissan_mk][i].label;
         if (label && (strstr(label, "Z33") || strstr(label, "350Z") || strstr(label, "Fairlady"))) {
-          idx = i;
+          cached_car = i;
           break;
         }
       }
     }
-#endif
   }
-  return idx < 0 ? 4 : idx;
+  *out_mk = cached_mk;
+  *out_car = cached_car;
+}
+
+static const char *vs_gemballa_name(int car_idx) {
+  switch (car_idx) {
+    case 0: return "GEMBALLA Avalanche";
+    case 1: return "GEMBALLA 3.8RS";
+    case 2: return "GEMBALLA RSR";
+    default: return "GEMBALLA";
+  }
 }
 
 #define VS_PROFILE_PLACE 23
@@ -4045,7 +4056,7 @@ static void vs_link_receive(void *ctx) { (void)ctx; net_race_receive(); }
 static void vs_profile(unsigned char *p) {
   int power, handling;
   menu_tune(&G.menu, &power, &handling);
-  p[0] = (unsigned char)G.menu.maker, p[1] = (unsigned char)G.menu.car, p[2] = (unsigned char)G.menu.color;
+  p[0] = (unsigned char)(G.menu.maker + CARDB_MAKER0), p[1] = (unsigned char)G.menu.car, p[2] = (unsigned char)G.menu.color;
   p[3] = (unsigned char)power, p[4] = (unsigned char)handling;
   for (int i = 0; i < 5; ++i) p[VS_PROFILE_CAR + i] = G.menu.name[i] >= 0 ? (unsigned char)G.menu.name[i] : 255;
   int title = menu_title(&G.menu);
@@ -4114,23 +4125,88 @@ static int vs_r35(int maker, int car) {
   return 0;
 }
 
-/* a player's car from its profile (NULL: none this app knows) */
-static const cardb_color *vs_color(const net_player *pl) {
+typedef struct {
+  int valid;
+  int is_gemballa_proxy;
+  int maker;
+  int car;
+  int color;
+  int ccolor;
+  const cardb_color *col;
+  vs_dress_t dress;
+  const char *label;
+} vs_car_info;
+
+/* Resolve a player's canonical wire car (maker = local_maker + CARDB_MAKER0) into local CARDB indices,
+   substituting a safe local Z33 proxy with stock dress-up when pure EXP encounters Gemballa cars. */
+static void vs_resolve_car(const net_player *pl, vs_car_info *out) {
+  memset(out, 0, sizeof *out);
+  if (!pl || pl->profile_len < VS_PROFILE_CAR) return;
   const unsigned char *p = pl->profile;
-  if (pl->profile_len < VS_PROFILE_CAR || p[0] >= CARDB_ALL || p[1] >= CARDB_NCARS[p[0]]) return NULL;
-  const cardb_car *c = &CARDB_CARS[p[0]][p[1]];
-  if (p[2] >= c->ncolors) return NULL;
+  int canon_mk = p[0], in_car = p[1], in_col = p[2];
   int cc = pl->profile_len > VS_PROFILE_CC ? p[VS_PROFILE_CC] : 0;
-  if (cc <= 0 || cc > c->ncustom) return &c->colors[p[2]];
-  /* the special colour the player's card wears: its swatch, name and paint over its own colour's (a few copies, one a call: the callers use it at once) */
+
+  int proxy_mk = 0, proxy_car = 0;
+  vs_exp_proxy_car(&proxy_mk, &proxy_car);
+
+  /* Case 1: Gemballa (canonical maker 0) on a pure EXP build (CARDB_MAKER0 > 0) */
+  if (CARDB_MAKER0 > 0 && canon_mk < CARDB_MAKER0) {
+    const cardb_car *pc = &CARDB_CARS[proxy_mk][proxy_car];
+    int safe_col = (pc->ncolors > 0 && in_col >= 0) ? (in_col % pc->ncolors) : 0;
+    out->valid = 1;
+    out->is_gemballa_proxy = 1;
+    out->maker = proxy_mk;
+    out->car = proxy_car;
+    out->color = safe_col;
+    out->ccolor = 0;
+    out->col = &pc->colors[safe_col];
+    out->label = (canon_mk == 0) ? vs_gemballa_name(in_car) : "UNKNOWN CAR";
+    return;
+  }
+
+  /* Case 2: Shared car present in local CARDB */
+  int local_mk = canon_mk - CARDB_MAKER0;
+  if (local_mk < 0 || local_mk >= CARDB_ALL || in_car < 0 || in_car >= CARDB_NCARS[local_mk]) {
+    const cardb_car *pc = &CARDB_CARS[proxy_mk][proxy_car];
+    out->valid = 1;
+    out->is_gemballa_proxy = 1;
+    out->maker = proxy_mk;
+    out->car = proxy_car;
+    out->color = 0;
+    out->ccolor = 0;
+    out->col = &pc->colors[0];
+    out->label = "UNKNOWN CAR";
+    return;
+  }
+
+  const cardb_car *c = &CARDB_CARS[local_mk][in_car];
+  int safe_col = (in_col >= 0 && in_col < c->ncolors) ? in_col : 0;
+  out->valid = 1;
+  out->maker = local_mk;
+  out->car = in_car;
+  out->color = safe_col;
+  out->dress = vs_dress(pl);
+  out->label = c->label;
+  if (cc <= 0 || cc > c->ncustom) {
+    out->ccolor = 0;
+    out->col = &c->colors[safe_col];
+    return;
+  }
   static cardb_color wear[8];
   static int at;
   cardb_color *w = &wear[at++ & 7];
-  *w = c->colors[p[2]];
+  *w = c->colors[safe_col];
   w->swatch = c->custom[cc - 1].swatch;
   w->name = c->custom[cc - 1].name;
   w->paint = c->custom[cc - 1].paint;
-  return w;
+  out->ccolor = cc;
+  out->col = w;
+}
+
+static const cardb_color *vs_color(const net_player *pl) {
+  vs_car_info rc;
+  vs_resolve_car(pl, &rc);
+  return rc.valid ? rc.col : NULL;
 }
 
 /* the save's name as the versus sends it: its characters' (ASCII) or, a save from before
@@ -4528,32 +4604,7 @@ static void vs_menu(void) {
   }
   unsigned char profile[VS_PROFILE_LEN];
   vs_profile(profile);
-  { /* MIXED_PROFILE_SPOOF_LOBBY */
-    int mixed_has_vanilla = 0;
-    const net_lobby *mixed_l = net_lobby_now();
-    if (mixed_l && mixed_l->connected) {
-      int mixed_i;
-      for (mixed_i = 0; mixed_i < mixed_l->n; ++mixed_i) {
-        // Vanilla builds have a profile length < VS_PROFILE (which is 22)
-        if (mixed_i != mixed_l->me && mixed_l->player[mixed_i].profile_len < VS_PROFILE) {
-          mixed_has_vanilla = 1;
-          break;
-        }
-      }
-    }
-    if (mixed_has_vanilla && profile[0] == 0
-#ifdef CARDB_MAKER0
-        && CARDB_MAKER0 == 0
-#endif
-    ) {
-      profile[0] = 3; /* Nissan */
-      profile[1] = mixed_z33_car_index();
-      g_mixed_spoof_active = 1;
-      /* handled by lobby asset_mismatch banner */
-    } else {
-      g_mixed_spoof_active = 0;
-    }
-  }
+
   net_poll(now, menu_vs_status(m), name, profile, VS_PROFILE_LEN);
   if (net_host_closed()) {
     vs_off();
@@ -4583,9 +4634,9 @@ static void vs_menu(void) {
         end |= pl->profile[VS_PROFILE_CAR + j] == 255;
         m->vs.glyph[i][j] = (short)(end ? -1 : pl->profile[VS_PROFILE_CAR + j]);
       }
-      const cardb_color *col = vs_color(pl);
-      const cardb_car *car = col ? &CARDB_CARS[pl->profile[0]][pl->profile[1]] : NULL;
-      vs_ascii(m->vs.car[i], sizeof m->vs.car[i], car ? car->label : "?");
+      vs_car_info rc;
+      vs_resolve_car(pl, &rc);
+      vs_ascii(m->vs.car[i], sizeof m->vs.car[i], rc.valid ? rc.label : "?");
       m->vs.mismatch[i] = i != l->me && !vs_same_build(pl);
       if (m->vs.mismatch[i]) {
         char why[64];
@@ -4684,12 +4735,13 @@ static void vs_menu(void) {
     for (int k = 0; k < m->vs.match_n; ++k) {
       const net_player *pl = &go.player[k];
       const unsigned char *p = pl->profile;
-      int car = vs_color(pl) != NULL;
-      m->vs.match[k].maker = car ? p[0] : -1;
-      m->vs.match[k].car = car ? p[1] : -1;
-      m->vs.match[k].color = car ? p[2] : -1;
-      m->vs.match[k].power = car && p[3] <= CAR_TUNE_MAX ? p[3] : 0;
-      m->vs.match[k].handling = car && p[4] <= CAR_TUNE_MAX ? p[4] : 0;
+      vs_car_info rc;
+      vs_resolve_car(pl, &rc);
+      m->vs.match[k].maker = rc.valid ? rc.maker : -1;
+      m->vs.match[k].car = rc.valid ? rc.car : -1;
+      m->vs.match[k].color = rc.valid ? rc.color : -1;
+      m->vs.match[k].power = rc.valid && p[3] <= CAR_TUNE_MAX ? p[3] : 0;
+      m->vs.match[k].handling = rc.valid && p[4] <= CAR_TUNE_MAX ? p[4] : 0;
       for (int j = 0, end = pl->profile_len < VS_PROFILE_NAME; j < 5; ++j) {
         end |= p[VS_PROFILE_CAR + j] == 255;
         m->vs.match[k].glyph[j] = (short)(end ? -1 : p[VS_PROFILE_CAR + j]);
@@ -4701,11 +4753,10 @@ static void vs_menu(void) {
         menu_name_glyphs(m->vs.match[k].glyph, nm);
       }
       /* (an older build's: none, the box shows the first) */
-      vs_dress_t d = vs_dress(pl);
-      m->vs.match[k].aero = d.aero, m->vs.match[k].mirror = d.mirror, m->vs.match[k].wing = d.wing;
-      m->vs.match[k].bonnet = d.bonnet, m->vs.match[k].wheel = d.wheel, m->vs.match[k].neon = d.neon;
-      m->vs.match[k].vinyl = d.vinyl;
-      m->vs.match[k].ccolor = pl->profile_len > VS_PROFILE_CC ? pl->profile[VS_PROFILE_CC] : 0;
+      m->vs.match[k].aero = rc.dress.aero, m->vs.match[k].mirror = rc.dress.mirror, m->vs.match[k].wing = rc.dress.wing;
+      m->vs.match[k].bonnet = rc.dress.bonnet, m->vs.match[k].wheel = rc.dress.wheel, m->vs.match[k].neon = rc.dress.neon;
+      m->vs.match[k].vinyl = rc.dress.vinyl;
+      m->vs.match[k].ccolor = rc.ccolor;
       m->vs.match[k].title = pl->profile_len >= VS_PROFILE_DRESS ? p[VS_PROFILE_NAME] | p[VS_PROFILE_NAME + 1] << 8 : 0;
     }
     m->vs.ramp = go.ramp < MENU_VS_RAMPS ? go.ramp : 0;
@@ -4933,10 +4984,10 @@ static void vs_left_check(void) {
     G.vs_left[k] = 1;
     G.vs_left_n++;
     car_link_drop(k);
-    const cardb_color *col = vs_color(&G.vs_go.player[k]);
-    const cardb_car *car = col ? &CARDB_CARS[G.vs_go.player[k].profile[0]][G.vs_go.player[k].profile[1]] : NULL;
+    vs_car_info rc;
+    vs_resolve_car(&G.vs_go.player[k], &rc);
     char name[64];
-    snprintf(name, sizeof name, "%s", car ? car->label : G.vs_go.player[k].name);
+    snprintf(name, sizeof name, "%s", rc.valid ? rc.label : G.vs_go.player[k].name);
     for (char *c = name; *c; ++c)
       if (*c == '[') *c = 0;
     for (size_t n = strlen(name); n && name[n - 1] == ' '; --n) name[n - 1] = 0;
@@ -5145,8 +5196,9 @@ static void menu_frame(float dt, double frame_start) {
       for (int k = 0; k < G.vs_go.n && G.n_rival < CAR_LINK_MACHINES - 1 && G.n_rival < CAR_RIVALS; ++k) {
         if (k == G.vs_go.pcb) continue;
         const net_player *pl = &G.vs_go.player[k];
-        const cardb_color *oc = vs_color(pl);
-        if (!oc) oc = col;
+        vs_car_info rc;
+        vs_resolve_car(pl, &rc);
+        const cardb_color *oc = rc.valid ? rc.col : col;
         car_link_car *o = &others[G.n_rival];
         memset(o, 0, sizeof *o);
         o->pcb = k;
@@ -5160,7 +5212,7 @@ static void menu_frame(float dt, double frame_start) {
         G.rival_paint[G.n_rival] = oc->paint;
         pack_load_now(oc->pack, oc->paint != 0);
         /* dressed up as its player's (the profile's; its aero and wheels in now) */
-        G.rival_dress[G.n_rival] = vs_dress(pl);
+        G.rival_dress[G.n_rival] = rc.valid ? rc.dress : vs_dress(pl);
         G.rival_tune[G.n_rival][0] = o->power, G.rival_tune[G.n_rival][1] = o->handling;
         menu_aero_want(oc->pack, G.rival_dress[G.n_rival].aero);
         if (G.rival_dress[G.n_rival].wheel) wheel_model(G.rival_dress[G.n_rival].wheel);
@@ -5895,11 +5947,7 @@ void app_frame(float dt) {
     unsigned char profile[VS_PROFILE];
     vs_name(name, sizeof name);
     vs_profile(profile);
-  { /* MIXED_PROFILE_SPOOF_RACE */
-    if (g_mixed_spoof_active && profile[0] == 0) {
-      profile[0] = 3; /* Nissan */
-      profile[1] = mixed_z33_car_index();
-    }
+  {
   }
     /* (a host relays the others' packets all through it too) */
     if (vs_host_is_open()) vs_host_poll(now_ms() * 1e-3, name);
